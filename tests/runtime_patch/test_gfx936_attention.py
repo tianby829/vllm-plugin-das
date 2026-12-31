@@ -563,3 +563,47 @@ def test_master_off_after_install_skips_gdn_join(monkeypatch):
         torch.testing.assert_close(value, expected)
         if not enabled:
             assert torch.all(out == -1)
+
+
+@pytest.mark.parametrize("count,enabled", [(67, False), (68, True), (2048, True), (2049, False)])
+def test_short_gdn_copy_bounds(monkeypatch, count, enabled):
+    stub_fusion_binaries(monkeypatch)
+    gdn = load_provider(monkeypatch, "gdn")
+    monkeypatch.setattr(gdn, "eager", lambda x: True)
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "1")
+    monkeypatch.setenv("VLLM_HCU_GDN_JOIN_COPY", "1")
+    policy = SimpleNamespace(config=lambda *a: None, observe=Mock())
+    out = torch.full((count + 1, 32, 128), -1, dtype=torch.bfloat16)
+    d = torch.ones_like(out[:1])[None]
+    p = torch.zeros_like(out[1:count])[None]
+    result, joined = gdn.Gdn(policy).join(d, p, out, count, None)
+    assert joined is enabled
+    assert torch.equal(result, torch.cat((d, p), dim=1))
+    assert torch.all(out[count:] == -1)
+    if enabled:
+        assert result.data_ptr() == out.data_ptr()
+        policy.observe.assert_called_once_with("gdn_join_copy", count)
+    else:
+        assert torch.all(out == -1)
+        policy.observe.assert_not_called()
+
+
+@pytest.mark.parametrize("case", ["default", "master_off", "alias", "spec", "capture"])
+def test_short_gdn_copy_guards(monkeypatch, case):
+    stub_fusion_binaries(monkeypatch)
+    gdn = load_provider(monkeypatch, "gdn")
+    monkeypatch.setattr(gdn, "eager", lambda x: case != "capture")
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "0" if case == "master_off" else "1")
+    monkeypatch.delenv("VLLM_HCU_GDN_JOIN_COPY", raising=False)
+    if case != "default":
+        monkeypatch.setenv("VLLM_HCU_GDN_JOIN_COPY", "1")
+    policy = SimpleNamespace(config=lambda *a: None, observe=Mock())
+    out = torch.zeros((68, 32, 128), dtype=torch.bfloat16)
+    d = torch.ones_like(out[:1])[None]
+    p = out[:67][None] if case == "alias" else out[:67].clone()[None]
+    spec = object() if case == "spec" else None
+    result, joined = gdn.Gdn(policy).join(d, p, out, 68, spec)
+    assert not joined
+    assert torch.equal(result, torch.cat((d, p), dim=1))
+    assert torch.all(out == 0)
+    policy.observe.assert_not_called()

@@ -2,6 +2,7 @@
 
 import ast
 import importlib
+import os
 
 import torch
 import triton
@@ -33,6 +34,7 @@ def gdn_join(decode, prefill, out, cfg):
 class Gdn:
     def __init__(self, policy):
         self.policy = policy
+        self.copy_short = os.getenv("VLLM_HCU_GDN_JOIN_COPY", "0") == "1"
 
     def join(self, decode, prefill, output, count, spec):
         if (not torch.compiler.is_compiling() and henvs.optional_custom_op_enabled()
@@ -45,6 +47,20 @@ class Gdn:
                 and count > 0 and count <= output.shape[0]
                 and count == decode.shape[1] + prefill.shape[1]):
             target = output[:count]
+            if (self.copy_short and 68 <= count <= 2048 and target.shape[1:] == (32, 128)
+                    and target.is_contiguous() and eager(target)):
+                # The first write must not overwrite the second source.
+                start = target.data_ptr()
+                end = start + target.nbytes
+                for src in (decode, prefill):
+                    ptr = src.data_ptr()
+                    if ptr < end and start < ptr + src.nbytes:
+                        return torch.cat([decode, prefill], dim=1), False
+                split = decode.shape[1]
+                target[:split].copy_(decode[0])
+                target[split:].copy_(prefill[0])
+                self.policy.observe("gdn_join_copy", count)
+                return target.unsqueeze(0), True
             cfg = self.policy.config("gdn_join", count)
             if cfg and eager(target) and target.is_contiguous():
                 try:
